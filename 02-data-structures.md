@@ -18,9 +18,9 @@ const redis = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379")
 | Sorted set | Unique members ordered by score | `listpack` → `skiplist` + hash | Delayed jobs (score = run-at), leaderboards, time windows | Memory: ~2× a set |
 | Stream | Append-only log with consumer groups | radix tree of listpacks | Event log, at-least-once consumers with ack | Must be trimmed (`MAXLEN`/`MINID`) or it grows forever |
 
-*Version note:* On **Redis 6.0** (production Azure Cache for Redis), small hashes and sorted sets
-use `ziplist`, and lists always use `quicklist` (a linked list of ziplists). Pure `listpack`
-encodings for small hashes, sorted sets and lists were introduced in Redis 7.0 (sets in 7.2).
+*Version note:* On **Redis 6.0**, small hashes and sorted sets use `ziplist`, and lists always
+use `quicklist` (a linked list of ziplists). Pure `listpack` encodings for small hashes, sorted
+sets and lists were introduced in Redis 7.0 (sets in 7.2).
 
 ## 2.2 Examples
 
@@ -54,7 +54,7 @@ const status = await redis.hget(runKey, "status")
 ```ts
 const key = "yotpo-sync:seen:2026-12-01"
 const res = await redis.multi().sadd(key, orderId).expire(key, 2 * 24 * 3600).exec()
-for (const [err] of res ?? []) if (err) throw err // never ignore per-command errors (module 9 §9.7)
+for (const [err] of res ?? []) if (err) throw err // never ignore per-command errors (section 3.7)
 const isNew = res?.[0]?.[1] === 1 // one round trip; SADD returns 0 for a duplicate
 ```
 
@@ -66,7 +66,7 @@ await redis.zadd("yotpo-sync:retry-at", Date.now() + 60_000, productId)
 const due = await redis.zrangebyscore("yotpo-sync:retry-at", 0, Date.now(), "LIMIT", 0, 100)
 ```
 
-This is exactly how BullMQ stores **delayed jobs** (module 4).
+This is exactly how BullMQ stores **delayed jobs** ([module 5](05-job-queues-and-scheduling.md)).
 
 ### Stream — durable-ish event log with acknowledgments
 
@@ -81,10 +81,10 @@ const msgs = await redis.xreadgroup("GROUP", "workers", "worker-1", "COUNT", 10,
   "STREAMS", "yotpo-sync:events", ">")
 ```
 
-## 2.3 Same problem, different structures
+## 2.3 One problem, six ways to store it
 
 "Store the sync status of 100,000 products" — **measured on Redis 8.12, default config**
-(`used_memory` before/after loading 100k items, value `"synced"`):
+(`used_memory` before/after loading the 100k items with `"synced"` as each record value):
 
 | Option | Memory | Per item | Pros | Cons |
 |--------|--------|----------|------|------|
@@ -101,7 +101,7 @@ const msgs = await redis.xreadgroup("GROUP", "workers", "worker-1", "COUNT", 10,
 > **Redis 6.0** (Azure Cache for Redis), large sorted sets use `skiplist + dict` (~2× a set and
 > several times larger than the 8.12 figure above) and sets use a heavier hash table. **Always
 > re-measure against `redis-lab-6` (6.0)** before budgeting memory for our shared 1 GB production
-> instance (commands in module 3 §3.2); check the encoding with `OBJECT ENCODING yotpo-sync:bucket:1`.
+> instance (commands in [section 4.2](04-memory-and-performance.md#42-what-a-key-really-costs)); check the encoding with `OBJECT ENCODING yotpo-sync:bucket:1`.
 
 ## 2.4 Key naming conventions
 
@@ -112,7 +112,7 @@ across teams), lowercase, `:` as separator.
 yotpo-sync:product:123            # cache entry
 yotpo-sync:lock:full-sync         # lock
 yotpo-sync:run:42                 # run state (hash)
-{yotpo-sync}:yotpo-products:...   # queue keys (our own queue, or BullMQ's `prefix` option; module 4)
+{yotpo-sync}:yotpo-products:...   # queue keys (our own queue, or BullMQ's `prefix` option; module 5)
 ```
 
 Rules:
@@ -126,19 +126,11 @@ Rules:
 - Don't put unbounded user input in key names without normalizing it.
 - **Define the prefix once per app** and build cache keys and queue keys from it, so each
   app owns exactly two patterns (`yotpo-sync:*`, `{yotpo-sync}:*`) for memory scans, access
-  policies and the shared ownership table (module 3). Write cache keys through one helper that
+  policies and the shared ownership table ([module 4](04-memory-and-performance.md)). Write cache keys through one helper that
   requires a TTL (and adds jitter) — then a key without a TTL can't be written by mistake.
 - **Don't separate apps with logical databases (`SELECT 1`, `SELECT 2`…).** The `SELECT` docs:
   "Don't use them to run multiple unrelated applications in a single Redis instance" — they share
   memory, CPU and eviction, and cluster mode only supports database 0.
-- **Do separate apps with ACL rules**: one identity per app restricted to its patterns
-  (`~yotpo-sync:* ~{yotpo-sync}:*`) and without dangerous commands (`-@dangerous`, which covers
-  `FLUSHALL`, `KEYS`, `DEBUG`, `CONFIG`). A key pattern alone does not block `FLUSHALL` — you must
-  remove the command too. Azure Cache for Redis disables the `ACL` command but accepts the same
-  syntax as [custom data access policies](https://learn.microsoft.com/azure/azure-cache-for-redis/cache-configure-role-based-access-control)
-  (Basic/Standard/Premium; requires Microsoft Entra auth instead of access keys — disable Access
-  Keys authentication once all teams have migrated, or leaked keys bypass every policy). See
-  [ACL](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/).
 
 ## 2.5 TTL rules
 
@@ -152,8 +144,8 @@ Rules:
 - Check for keys without a TTL in your prefix (a sample is enough; one connection, not one per key):
 
   ```bash
-  # Against Azure Cache for Redis, add -h <host> -p 6380 --tls and set REDISCLI_AUTH=<key>
-  # (never pass -a on the command line where it leaks into shell history and ps).
+  # Never pass -a on the command line where it leaks into shell history
+  # A password passed with -a becomes part of the command line
   redis-cli --scan --pattern 'yotpo-sync:*' --count 1000 | head -1000 > keys.txt
   awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "TTL \"%s\"\n", $0 }' keys.txt \
     | redis-cli | paste -d'\t' - keys.txt | awk -F'\t' '$1 == -1 {print $2}'
@@ -200,7 +192,7 @@ Rules:
 - **Store only what you read.** Cache the 6 fields you need, not the 200-field API response.
 - **One client per process, reused.** Don't create a connection per request; the instance has a
   connection limit shared by all apps. The exception is blocking commands (`BRPOPLPUSH`,
-  `XREADGROUP BLOCK`): each blocking consumer needs its own connection (module 4 §4.2).
+  `XREADGROUP BLOCK`): each blocking consumer needs its own connection ([section 5.2](05-job-queues-and-scheduling.md#52-ioredis-client-setup-for-queues)).
 
 ## Official references
 
@@ -209,10 +201,3 @@ Rules:
 - [Transactions](https://redis.io/docs/latest/develop/using-commands/transactions/) · [Pipelining](https://redis.io/docs/latest/develop/using-commands/pipelining/)
 - [SCAN](https://redis.io/docs/latest/commands/scan/) · [UNLINK](https://redis.io/docs/latest/commands/unlink/) · [redis-cli](https://redis.io/docs/latest/develop/tools/cli/)
 - [Redis anti-patterns](https://redis.io/learn/howtos/antipatterns/) (Redis Learn)
-
-## Questions to bring back
-
-1. List the key patterns your app writes. Which have no TTL? Should they?
-2. Do you have any key that grows without bound (a list, set, stream, hash)? Who trims it?
-3. Is there a place where you `GET` a JSON blob, change one field, and `SET` it back? That's a
-   race condition — which structure fixes it?

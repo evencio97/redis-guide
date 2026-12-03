@@ -33,13 +33,12 @@ flowchart LR
   end
 ```
 
-- A **single main thread** executes every command, one after another — the docs describe Redis
+- A **single main thread** executes every command, one after another — the Redis docs describe it
   as "mostly a single-threaded server from the POV of commands execution". Optional I/O threads
   (`io-threads`, off by default; reimplemented in Redis 8.0) read/parse sockets and write replies
   in parallel, but **command execution is still serial**.
 - Why it is fast anyway: everything is in memory, there are no locks to contend for and most
-  commands are O(1) or O(log N). Don't quote a throughput number — measure ours with
-  `redis-benchmark` (the official benchmarks page explains the pitfalls).
+  commands are O(1) or O(log N).
 - **Every command is atomic.** Requests are served sequentially, so nothing interleaves inside a
   command. `INCR` can't lose updates; `SET key val NX` can't let two clients both "win".
 - **Consequence for us:** a slow command freezes the whole instance for *everybody*.
@@ -113,9 +112,7 @@ So TTLs free memory *eventually*, not instantly.
 | AOF (append-only file) | Every write is appended to a log, `fsync` every second (`appendfsync everysec`, the default); periodically rewritten/compacted | ~1 second of writes (up to ~2 s if the disk stalls `fsync`) |
 | Replica | Async copy on another node; promoted on failover | Writes the replica hadn't received yet |
 
-Which of these we get on Azure depends on the tier (module 6 §6.5). Microsoft's docs list
-**Redis 6.0** as the only version for all three Azure Cache for Redis tiers; confirm ours with
-`INFO server` (README checklist).
+Which of these we get on Azure depends on the tier and/or instance configuration.
 
 **Replication is asynchronous** — Redis replies `OK` before the replica has the write:
 
@@ -131,7 +128,8 @@ sequenceDiagram
 ```
 
 Even `WAIT` doesn't make Redis strongly consistent: "acknowledged writes can still be lost during
-a failover". This matters for locks (module 5) and queued jobs (module 4).
+a failover". This matters for locks ([module 6](06-concurrency-and-locks.md)) and queued jobs
+([module 5](05-job-queues-and-scheduling.md)).
 
 ## 1.6 Memory limit and eviction (preview)
 
@@ -144,7 +142,8 @@ flowchart LR
   P -- noeviction --> O[Reject: OOM command not allowed]
 ```
 
-A cache wants eviction; a queue must never lose a key. Module 3 covers this conflict in detail.
+A cache wants eviction; a queue must never lose a key. [Module 4](04-memory-and-performance.md#43-what-happens-when-memory-is-full-eviction-policies)
+covers this conflict in detail.
 
 ## 1.7 Pros and cons
 
@@ -157,13 +156,13 @@ A cache wants eviction; a queue must never lose a key. Module 3 covers this conf
 | Great primitives for coordination: `SET NX`, `INCR`, blocking pops, Lua | Distributed locks are subtle and not safe for strict correctness on their own |
 | Mature queue libraries built on it (BullMQ) | Shared instances have no isolation: memory, CPU and keys are all shared |
 
-## 1.8 Redis vs a traditional database, in one paragraph
+## 1.8 Redis vs a traditional database
 
 A database like PostgreSQL stores data on disk, keeps hot pages in memory, guarantees
 durability on commit, and lets you query by any column. Redis keeps *all* data in memory,
 answers only "give me this key", and trades durability for speed. Use Redis for data that is
 **small, hot, short-lived or reconstructible**; use PostgreSQL for data that is **large,
-queryable or must not be lost**. Module 7 goes deeper with examples.
+queryable or must not be lost**. [Module 8](08-architecture-decisions.md) goes deeper with examples.
 
 ## Hands-on
 
@@ -186,10 +185,3 @@ sleeps, every other client is blocked.
 - [EXPIRE — how Redis expires keys](https://redis.io/docs/latest/commands/expire/)
 - [Persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) · [Replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) · [WAIT](https://redis.io/docs/latest/commands/wait/)
 - [Benchmarks](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/benchmarks/) · [Redis 8.0 release notes](https://redis.io/docs/latest/operate/oss_and_stack/stack-with-enterprise/release-notes/redisce/redisos-8.0-release-notes/)
-
-## Questions to bring back
-
-1. Which of our apps run O(N) commands (`KEYS`, `HGETALL`, `SMEMBERS`, `LRANGE 0 -1`) and on
-   how many elements?
-2. What tier is our instance? What happens to our queued jobs if it restarts right now?
-3. Which data in our Redis would we *lose for good* if the instance were emptied?
