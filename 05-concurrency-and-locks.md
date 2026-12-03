@@ -6,7 +6,7 @@ Redis lock can fail, and design so that a failure isn't a disaster.
 ## 5.1 Race conditions in one example
 
 ```ts
-// ❌ check-then-act: two workers can both read "idle" and both start
+// ❌ check-then-act: two workers can read "idle" and both start
 const state = await redis.get("yotpo-sync:full-sync:state")
 if (state !== "running") {
   await redis.set("yotpo-sync:full-sync:state", "running")
@@ -35,7 +35,7 @@ Every "read, decide, write" across separate commands is a race. The fix is to ma
 
 | Tool | Atomic because | Use for |
 |------|----------------|---------|
-| Single commands: `INCR`, `HINCRBY`, `SADD`, `SET NX`, `GETDEL`, `LMOVE` | One command = one step on the single thread | Counters, dedup, claim-a-slot |
+| Single commands: `INCR`, `HINCRBY`, `SADD`, `SET NX`, `GETDEL` (6.2+), `LMOVE` (6.2+; `RPOPLPUSH` on 6.0) | One command = one step on the single thread | Counters, dedup, claim-a-slot |
 | `MULTI` / `EXEC` | Queued commands run back-to-back with nothing in between | Several writes that must all apply together |
 | `WATCH` + `MULTI` | Optimistic lock: `EXEC` aborts if a watched key changed | Read-modify-write with retry |
 | Lua script (`EVAL`) / Functions | Whole script runs without interruption | Read-decide-write logic (e.g. "delete only if I own it") |
@@ -56,7 +56,7 @@ run).
 
 ```ts
 import { randomUUID } from "node:crypto"
-import Redis from "ioredis"
+import { Redis } from "ioredis"
 
 const RELEASE = `
 if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
@@ -74,16 +74,28 @@ export async function withLock<T>(
   if (acquired !== "OK") return undefined // someone else holds it: skip (or retry later)
 
   const lost = new AbortController()
+  let validUntil = Date.now() + ttlMs
   const renew = setInterval(async () => {
-    const ok = await redis.eval(EXTEND, 1, key, token, ttlMs).catch(() => 0)
-    if (ok !== 1) lost.abort() // we no longer own the lock: stop working ASAP
+    try {
+      const ok = await redis.eval(EXTEND, 1, key, token, ttlMs)
+      if (ok === 1) {
+        validUntil = Date.now() + ttlMs
+      } else {
+        lost.abort() // server confirmed we no longer own the lock: stop working ASAP
+      }
+    } catch (err) {
+      logger.warn({ err, key }, "lock renewal failed")
+      // Don't abort on one transient blip if plenty of TTL remains; abort before expiry if retries keep failing.
+      if (Date.now() >= validUntil - ttlMs / 3) lost.abort()
+    }
   }, ttlMs / 3)
 
   try {
     return await work(lost.signal)
   } finally {
     clearInterval(renew)
-    await redis.eval(RELEASE, 1, key, token)
+    // If Redis is down the TTL frees the lock; don't let the release hide the work's own outcome.
+    await redis.eval(RELEASE, 1, key, token).catch((err: unknown) => logger.warn({ err, key }, "lock release failed"))
   }
 }
 
@@ -91,10 +103,14 @@ export async function withLock<T>(
 await withLock(redis, "yotpo-sync:lock:full-sync", 30_000, async (signal) => {
   for (const page of pages) {
     if (signal.aborted) throw new Error("lock lost")
-    await syncPage(page)
+    await syncPage(page, signal) // propagate signal so in-flight I/O aborts too
   }
 })
 ```
+
+`eval` keeps the example short. In production, register `RELEASE` and `EXTEND` once with
+`defineCommand` (module 4 §4.2) so ioredis runs them with `EVALSHA` instead of sending the script
+on every renewal.
 
 Why each piece exists:
 
@@ -111,9 +127,9 @@ Why each piece exists:
 
 Even a perfect implementation can end up with **two holders**:
 
-1. **Pauses.** The Node event loop is blocked, a GC pause or a slow network call takes longer
-   than the TTL. The lock expires, another process takes it, and the first one wakes up and keeps
-   writing — it doesn't know yet (diagram in Option B).
+1. **Pauses.** A blocked Node event loop, a GC pause, or a slow network call takes longer than
+   the TTL. The lock expires, another process takes it, and the first one wakes up and keeps
+   writing without knowing it lost the lock (see the diagram under Option B).
 2. **Failover.** Redis replies `OK` to `SET NX` before the replica has it. If the primary dies
    now, the new primary has no lock and grants it again.
 3. **Restart / data loss** (Basic tier, no persistence): all locks vanish.
@@ -134,11 +150,19 @@ overlap wastes time but doesn't corrupt anything. See module 6.
 
 ### Option B — Fencing tokens
 
+After acquiring the lock, take a token from the resource you protect and send it with every
+write:
+
 ```ts
-const fence = await redis.incr("yotpo-sync:fence:full-sync") // monotonically increasing
-// every write to the protected resource carries the token; the resource rejects older ones
-await sql`UPDATE sync_state SET cursor = ${cursor}, fence = ${fence}
-          WHERE id = 'full-sync' AND fence <= ${fence}`
+// The token comes from PostgreSQL, not from a Redis INCR: a Redis counter restarts at 0 after
+// a restart without persistence and can repeat values after a failover.
+const [row] = await sql<{ fence: number }[]>`UPDATE sync_state SET fence = fence + 1
+                                             WHERE id = 'full-sync' RETURNING fence`
+if (!row) throw new Error("sync_state row 'full-sync' is missing")
+// every later write carries the token; once a newer holder has taken one, ours matches nothing
+const updated = await sql`UPDATE sync_state SET cursor = ${cursor}
+                          WHERE id = 'full-sync' AND fence = ${row.fence}`
+if (updated.count === 0) throw new Error("fencing token superseded")
 ```
 
 ```mermaid
@@ -147,13 +171,15 @@ sequenceDiagram
   participant R as Redis
   participant B as Worker B
   participant DB as PostgreSQL
-  A->>R: acquire lock, INCR fence = 33
+  A->>R: acquire lock
+  A->>DB: take fence: 33
   Note over A: GC pause or blocked event loop longer than the TTL
   Note over R: lock expires
-  B->>R: acquire lock, INCR fence = 34
-  B->>DB: write with fence 34
-  A->>DB: wakes up, writes with fence 33
-  DB-->>A: 0 rows: 33 is older than 34
+  B->>R: acquire lock
+  B->>DB: take fence: 34
+  B->>DB: write WHERE fence = 34
+  A->>DB: wakes up, writes WHERE fence = 33
+  DB-->>A: 0 rows: the fence is now 34
 ```
 
 A zombie holder with an older token gets 0 rows updated and stops.
@@ -161,20 +187,34 @@ A zombie holder with an older token gets 0 rows updated and stops.
 ### Option C — Use PostgreSQL's lock when the data lives in PostgreSQL
 
 ```ts
-// session-level advisory lock: released automatically if the connection dies, no TTL to guess
-const client = await pool.connect()
+// Session-level advisory lock: released by pg_advisory_unlock, or automatically if the
+// connection dies. No TTL to guess.
+const FULL_SYNC_LOCK = 4_242_001 // one fixed bigint per protected job; keep them in one registry
+const client = await directPool.connect() // a direct connection, not PgBouncer in transaction mode
 try {
-  const { rows } = await client.query("SELECT pg_try_advisory_lock(hashtext($1)) AS ok", ["full-sync"])
-  if (!rows[0].ok) return
-  await runFullSync(client)
+  const { rows } = await client.query<{ ok: boolean }>("SELECT pg_try_advisory_lock($1) AS ok", [FULL_SYNC_LOCK])
+  if (!rows[0]?.ok) return // someone else is running it
+  try {
+    await runFullSync(client)
+  } finally {
+    await client.query("SELECT pg_advisory_unlock($1)", [FULL_SYNC_LOCK]) // only if acquired
+  }
 } finally {
-  await client.query("SELECT pg_advisory_unlock(hashtext($1))", ["full-sync"])
   client.release()
 }
 ```
 
-Or `SELECT ... FOR UPDATE SKIP LOCKED` on a row per job. These locks are tied to the database
-transaction/connection, so there's no expiry race.
+- **PgBouncer:** a session-level lock belongs to one server connection. Behind PgBouncer in
+  transaction mode (Azure Database for PostgreSQL flexible server has a built-in PgBouncer), the
+  next statement can run on another connection, so connect directly for this.
+- **Short work in one transaction:** `pg_try_advisory_xact_lock($1)` is released at
+  `COMMIT`/`ROLLBACK` and works behind PgBouncer. Don't use it to cover a 40-minute sync: a
+  transaction that long holds back vacuum.
+- **Lock keys:** use fixed numbers. `hashtext()`, often seen in examples, is an internal,
+  undocumented function.
+
+Alternatively, use `SELECT ... FOR UPDATE SKIP LOCKED` on a row per job. These locks are tied to
+the database transaction/connection, so there's no expiry race.
 
 ### What about Redlock?
 
@@ -195,7 +235,8 @@ flowchart TB
 ```
 
 1. **Dedup at enqueue** (`jobId`) — stops double triggers.
-2. **Its own queue with `setGlobalConcurrency(1)`** (module 4 §4.4) — stops overlap across
+2. **Its own queue with a global limit of 1** (a semaphore of 1 in our queue,
+   `setGlobalConcurrency(1)` in BullMQ; module 4 §4.7) — stops overlap across
    replicas and with a still-running previous run. Use `withLock` only for work that doesn't run
    through a queue.
 3. **Idempotent writes / fencing / DB constraints** — makes the rare double execution harmless.
@@ -205,8 +246,9 @@ flowchart TB
 - TTL should be a few times the *normal* time between renewals, not the whole job duration —
   with a watchdog, 30 s is typical. Without renewal, TTL must exceed the worst-case job duration,
   which means a crash keeps everything blocked that long.
-- Every external call inside the locked section needs its own timeout shorter than the TTL.
-- Decide upfront what "lock busy" means: **skip** (nightly job already running), **wait and
+- Every external call inside the locked section needs its own timeout shorter than the TTL
+  (`fetch(url, { signal: AbortSignal.timeout(10_000) })` in Node.js 24).
+- Decide up front what "lock busy" means: **skip** (nightly job already running), **wait and
   retry** (a per-entity update), or **fail loudly**.
 
 ## Official references

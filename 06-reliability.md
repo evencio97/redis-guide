@@ -6,8 +6,11 @@ out when they don't.
 ## 6.1 Assume at-least-once
 
 From modules 4 and 5: a job can run **more than once** (stalled detection, failover, a retry
-after a timeout that actually succeeded). It can also be **lost** (instance restart without
-persistence, eviction). Reliability means designing for both:
+after a timeout that actually succeeded). ioredis adds one more path: after a reconnect it
+re-sends commands that never got a reply (`autoResendUnfulfilledCommands`, on by default), so a
+non-idempotent command (like claiming a job) that already ran on the server runs again. A job can
+also be **lost** (instance restart without persistence, eviction). Reliability means designing
+for both:
 
 ```mermaid
 flowchart LR
@@ -17,8 +20,9 @@ flowchart LR
 
 ## 6.2 Retries
 
-Module 4 §4.3 sets `attempts: 5` with exponential backoff of 10 s as the queue default; delays
-grow as 2^(attempt-1) × delay: 10 s, 20 s, 40 s, 80 s.
+The BullMQ example in module 4 §4.6 sets `attempts: 5` with exponential backoff of 10 s as the
+queue default; delays grow as 2^(attempt-1) × delay: 10 s, 20 s, 40 s, 80 s. A custom queue
+uses the same formula (module 4 §4.4).
 
 ```mermaid
 flowchart TB
@@ -26,12 +30,12 @@ flowchart TB
   C -- "timeout, 429, 5xx, reset" --> A{Attempts left?}
   A -- yes --> B[delayed: backoff 10 s, 20 s, 40 s, 80 s] --> W[(wait)]
   A -- no --> F[(failed)]
-  C -- "400, validation, not found" --> U[throw UnrecoverableError] --> F
-  F --> AL[Alert, fix, retryJobs]
+  C -- "400, validation, not found" --> U[Fail now, no retry] --> F
+  F --> AL[Alert, fix, retry]
 ```
 
-- **Classify errors** as above. `UnrecoverableError` fails the job immediately, ignoring
-  `attempts`:
+- **Classify errors** as above. A permanent error should skip the remaining attempts: in a custom
+  queue, move the job straight to the dead list; in BullMQ, throw `UnrecoverableError`:
 
   ```ts
   import { UnrecoverableError } from "bullmq"
@@ -54,17 +58,19 @@ A job is idempotent if running it twice leaves the same result as running it onc
 | Upsert by natural key | `INSERT ... ON CONFLICT (external_id) DO UPDATE` instead of `INSERT` |
 | Conditional state transitions | `UPDATE orders SET status='sent' WHERE id=$1 AND status='pending'` — 0 rows = already done |
 | Idempotency key on external calls | Pass `Idempotency-Key: job-<id>` to APIs that support it |
-| Dedup set with TTL | `SADD yotpo-sync:done:2026-12-01 <id>` → 0 means skip (an optimisation, not a guarantee — Redis can lose it) |
-| Deterministic job ids | `jobId: "product-123-2026-12-01"` — duplicates absorbed at enqueue |
+| Dedup set with TTL | `MULTI` + `SADD yotpo-sync:done:2026-12-01 <id>` + `EXPIRE` → 0 means skip (an optimization, not a guarantee — Redis can lose it) |
+| Deterministic job IDs | `product-123-2026-12-01` (BullMQ: `jobId`) — duplicates absorbed at enqueue |
 
 Rule of thumb: **put the idempotency guarantee where the data is** (PostgreSQL constraint,
 API idempotency key). Redis-side dedup reduces wasted work but can be lost.
 
 ## 6.4 Recovering failed jobs
 
-- Failed jobs land in the `failed` set with the error and stack trace (kept per `removeOnFail`).
-  That's our dead-letter queue — **alert on it**, don't just let it grow.
-- Retry after a fix:
+- Failed jobs land in the dead-letter list (custom queue) or the `failed` set (BullMQ, with the
+  error and stack trace, kept per `removeOnFail`). **Alert on it**; don't just let it grow. Store
+  the last error on the job hash in a custom queue, or the dead list tells you nothing.
+- Retry after a fix: in a custom queue, a Lua script that moves IDs from `dead` back to `wait`
+  and resets `attempts`. In BullMQ:
 
   ```ts
   await queue.retryJobs({ state: "failed" }) // server-side, in batches; no job data loaded into Node
@@ -99,7 +105,7 @@ Azure Managed Redis: see module 7 §7.3.
 
 ```mermaid
 flowchart LR
-  B[App boot] -- upsertJobScheduler --> T[Scheduler tick]
+  B[App boot] -- "tick claim or upsertJobScheduler" --> T[Scheduler tick]
   T --> Q[Query PostgreSQL:<br/>changed since last successful run]
   Q --> J[Enqueue jobs] --> W[Workers] --> H[(run_history)]
   H -. last success .-> Q
@@ -114,12 +120,14 @@ An emptied Redis then costs one tick of delay, not lost work.
 |----------------|-------------|-------|
 | `OOM command not allowed when used memory > 'maxmemory'` | Instance full, policy didn't/couldn't evict | `INFO memory`, biggest prefixes, retention settings |
 | Jobs "disappear" | Eviction, restart (Basic tier), `removeOnComplete` too aggressive | `evicted_keys`, Azure Errors metric, job options |
-| Same job processed twice | Stalled job (lock not renewed), retry after timeout, two schedulers | Worker logs "stalled", event loop lag, number of scheduler sources |
-| Jobs stuck in `active` | Worker killed without `close()`, waiting on stalled check | Graceful shutdown, `stalledInterval` |
-| Jobs stuck in `wait`, nothing processing | No workers connected, wrong queue name/prefix, Redis connection error | `queue.getWorkers()`, connection logs |
+| Same job processed twice | Stalled job (lease/lock not renewed), retry after timeout, two schedulers, a command re-sent after reconnect | Stall counts or worker logs "stalled", event loop lag, number of scheduler sources |
+| Jobs stuck in `active` | Worker killed without a graceful shutdown, waiting for the reaper / stalled check | Graceful shutdown, reaper interval (BullMQ: `stalledInterval`) |
+| Jobs stuck in `wait`, nothing processing | No workers connected, wrong queue name/prefix, Redis connection error | `CLIENT LIST` (BullMQ: `queue.getWorkers()`), connection logs |
+| Worker loop dies with `MaxRetriesPerRequestError` | Blocking connection without `maxRetriesPerRequest: null` (module 4 §4.2) | Connection options |
+| Errors after a quiet period (`ECONNRESET`) | Azure closed a connection idle for 10 minutes | Periodic `PING` under 10 min (module 4 §4.2) |
 | `ERR max number of clients reached` | Connection leak (new client per request) | `INFO clients`, Azure Connected Clients |
 | Timeouts / high latency for everyone | Slow commands, big keys, Server Load ~100% | `SLOWLOG GET`, `--bigkeys`, Azure Server Load |
-| `MOVED`/`READONLY` errors during maintenance | Failover in progress | Client reconnect settings (`retryStrategy`) |
+| `MOVED`/`READONLY` errors during maintenance | Failover or cluster slot move in progress | `reconnectOnError` for `READONLY` (module 9 §9.5); Cluster client (`new Cluster(...)`) for `MOVED` |
 
 ## 6.7 Observability checklist
 

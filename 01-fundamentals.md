@@ -35,9 +35,9 @@ flowchart LR
 
 - A **single main thread** executes every command, one after another — the docs describe Redis
   as "mostly a single-threaded server from the POV of commands execution". Optional I/O threads
-  (`io-threads`, off by default; reimplemented in Redis 8.0) read sockets and parse the protocol
+  (`io-threads`, off by default; reimplemented in Redis 8.0) read/parse sockets and write replies
   in parallel, but **command execution is still serial**.
-- Why it is fast anyway: everything is in memory, there are no locks to contend on and most
+- Why it is fast anyway: everything is in memory, there are no locks to contend for and most
   commands are O(1) or O(log N). Don't quote a throughput number — measure ours with
   `redis-benchmark` (the official benchmarks page explains the pitfalls).
 - **Every command is atomic.** Requests are served sequentially, so nothing interleaves inside a
@@ -47,10 +47,10 @@ flowchart LR
 | Command | Complexity | Risk on a shared instance |
 |---------|-----------|---------------------------|
 | `GET`, `SET`, `INCR`, `HGET`, `LPUSH` | O(1) | None |
-| `ZADD`, `ZRANGEBYSCORE` (small range) | O(log N) | None |
+| `ZADD`, `ZRANGEBYSCORE` (`ZRANGE … BYSCORE` on 6.2+) | O(log N) / O(log N + M) | Low for small ranges; large ranges block |
 | `KEYS pattern` | O(all keys) | **Blocks everyone** — never use |
 | `HGETALL` / `SMEMBERS` / `LRANGE 0 -1` on a big collection | O(N) | Blocks proportionally to size |
-| `DEL` on a huge key | O(N) frees | Use `UNLINK` (frees in background) |
+| `DEL` on a huge key | O(N) (blocks while freeing) | Use `UNLINK` (frees in background) |
 | Long Lua script / `FUNCTION` | Runs until done | Blocks everyone while running |
 | `FLUSHALL` | O(all keys) | Deletes **every app's** data |
 
@@ -70,8 +70,8 @@ flowchart TB
   plus the actual data. **Every key has a fixed overhead before your data** — measured on
   Redis 8.12: a key like `yotpo-sync:product:1:status` holding `"synced"` uses ~85 bytes.
 - **Encodings change automatically with size.** A small hash is stored as a compact
-  `listpack` (a flat byte array, very memory efficient). Once it passes a threshold it is
-  converted to a real hash table — faster lookups, but several times more memory. Defaults:
+  `listpack` (a flat byte array, very memory efficient). Once it passes a threshold, it is
+  converted to a real hash table — faster lookups, but several times the memory. Defaults:
 
   | Type | Compact encoding | Converts when |
   |------|-----------------|---------------|
@@ -109,12 +109,13 @@ So TTLs free memory *eventually*, not instantly.
 | Mechanism | How it works | What you can lose |
 |-----------|-------------|-------------------|
 | None | RAM only | **Everything** on restart |
-| RDB snapshot | `fork()` the process; child writes a point-in-time file. Copy-on-write means pages changed during the snapshot are duplicated in RAM | Everything since the last snapshot (minutes) |
-| AOF (append-only file) | Every write appended to a log, `fsync` every second (`appendfsync everysec`, the default); periodically rewritten/compacted | ~1 second of writes (up to ~2 s if the disk stalls `fsync`) |
+| RDB snapshot | Forks the process; the child writes a point-in-time file. Copy-on-write means pages changed during the snapshot are duplicated in RAM | Everything since the last snapshot (minutes) |
+| AOF (append-only file) | Every write is appended to a log, `fsync` every second (`appendfsync everysec`, the default); periodically rewritten/compacted | ~1 second of writes (up to ~2 s if the disk stalls `fsync`) |
 | Replica | Async copy on another node; promoted on failover | Writes the replica hadn't received yet |
 
-Which of these we get on Azure depends on the tier (module 6 §6.5). All three Azure Cache for
-Redis tiers run **Redis 6.0**.
+Which of these we get on Azure depends on the tier (module 6 §6.5). Microsoft's docs list
+**Redis 6.0** as the only version for all three Azure Cache for Redis tiers; confirm ours with
+`INFO server` (README checklist).
 
 **Replication is asynchronous** — Redis replies `OK` before the replica has the write:
 
@@ -176,7 +177,7 @@ redis-benchmark -q -n 100000 -t set,get   # throughput on *this* machine
 ```
 
 The `DEBUG SLEEP` experiment is the best way to *feel* the single thread: while one client
-sleeps, every other client is stuck.
+sleeps, every other client is blocked.
 
 ## Official references
 
@@ -191,4 +192,4 @@ sleeps, every other client is stuck.
 1. Which of our apps run O(N) commands (`KEYS`, `HGETALL`, `SMEMBERS`, `LRANGE 0 -1`) and on
    how many elements?
 2. What tier is our instance? What happens to our queued jobs if it restarts right now?
-3. Which data in our Redis would we *lose for good* if the instance was emptied?
+3. Which data in our Redis would we *lose for good* if the instance were emptied?

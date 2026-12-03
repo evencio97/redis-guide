@@ -18,7 +18,7 @@ pie showData
   raised to 60%, which leaves even less for data.
 - **Fragmentation**: the allocator can't always reuse freed memory perfectly
   (`mem_fragmentation_ratio` = RSS / used in `INFO memory`). Watch its trend.
-- **Fork / copy-on-write**: when Redis snapshots or syncs a replica it forks; pages written during
+- **Fork / copy-on-write**: when Redis snapshots or syncs a replica, it forks; pages written during
   that time are duplicated in RAM — one reason Azure reserves memory.
 
 **Planning rule:** ~800 MB for everyone's data, and Microsoft's memory guidance is to scale up
@@ -40,31 +40,34 @@ loading 100,000 keys named `yotpo-sync:product:<id>`):
 | 100,000 | Only needed fields + `EX 3600` | **51 MB** | 535 B | 8.5% |
 | 100,000 | Status string `"synced"` | **8 MB** | 85 B | 1.3% |
 
-The TTL costs ~24 bytes per key; storing the full payload costs 8×. The biggest win is almost
-always **storing less per key**, not clever encodings.
+The TTL costs ~24 bytes per key; storing the full payload costs 8× more than storing only the
+needed fields. The biggest win is almost always **storing less per key**, not clever encodings.
+(Re-measure against `redis-lab-6` if budgeting for Redis 6.0, where per-key overhead is slightly
+higher than on 8.12.)
 
 Measure, don't guess:
 
 ```bash
 redis-cli MEMORY USAGE yotpo-sync:product:123        # bytes for one key, incl. overhead
 redis-cli --scan --pattern 'yotpo-sync:*' --count 1000 | wc -l   # how many keys we own
-redis-cli --memkeys                                  # biggest keys by memory (off-peak)
-redis-cli --keystats                                 # combined key-size statistics (recent redis-cli)
+redis-cli -i 0.1 --memkeys                           # biggest keys by memory (throttled, off-peak)
+redis-cli -i 0.1 --keystats                          # combined key-size statistics (redis-cli 7.2+, throttled)
 ```
 
 Estimate a prefix's total: sample 1,000 keys, run `MEMORY USAGE` on them through one connection
-(the `sed | redis-cli` pipe in module 2 §2.5), average, multiply by count.
+(using the quoted `awk | redis-cli` pipe in module 2 §2.5), average the results, and multiply by
+the key count.
 
 ## 3.3 What happens when memory is full: eviction policies
 
 When `used_memory` reaches `maxmemory`, the **instance-wide** `maxmemory-policy` decides:
 
-| Policy | Behaviour when full | Good for |
+| Policy | Behavior when full | Good for |
 |--------|--------------------|----------|
 | `noeviction` | Writes fail with `OOM command not allowed...`; reads still work | Queues, locks — data that must never silently vanish |
 | `allkeys-lru` | Evict least-recently-used key, any key | Pure cache |
 | `allkeys-lfu` | Evict least-frequently-used key, any key | Pure cache with hot/cold skew |
-| `volatile-lru` *(Azure default)* | Evict LRU **among keys with a TTL**; if none have TTL, behaves like `noeviction` | Mixed cache + persistent data |
+| `volatile-lru` *(Azure default)* | Evict LRU **among keys with a TTL**; if none have a TTL, behaves like `noeviction` | Mixed cache + persistent data |
 | `volatile-lfu` / `volatile-ttl` / `volatile-random` / `allkeys-random` | Variants | Rarely the right answer |
 | `allkeys-lrm` / `volatile-lrm` *(Redis 8.6+)* | Evict least recently **modified** | Not available on Azure today |
 
@@ -75,11 +78,18 @@ When `used_memory` reaches `maxmemory`, the **instance-wide** `maxmemory-policy`
 
 ### The core conflict of a shared instance
 
-- A **cache** wants eviction (`allkeys-lru`): old entries disappear, the app refetches.
+- A **cache** wants eviction (`allkeys-lru`): old entries disappear and the app refetches.
 - A **queue** wants `noeviction`: if Redis evicts a job hash or a lock, jobs silently vanish
   or run twice. BullMQ's production guide requires `noeviction`, and BullMQ logs
-  `IMPORTANT! Eviction policy is volatile-lru. It should be "noeviction"` at startup otherwise —
-  check your app logs for it.
+  `IMPORTANT! Eviction policy is volatile-lru. It should be "noeviction"` at startup otherwise.
+  Our own queue code gets no such warning, so add the same check at startup (`CONFIG` is disabled
+  on Azure, but `INFO` works):
+
+  ```ts
+  const memory = await redis.info("memory")
+  const policy = /maxmemory_policy:(\S+)/.exec(memory)?.[1]
+  if (policy !== "noeviction") logger.warn({ policy }, "queue keys can be evicted: maxmemory-policy should be noeviction")
+  ```
 - There is **one policy for the whole instance.**
 
 What Azure's `volatile-lru` does to each kind of key when memory is full:
@@ -99,8 +109,11 @@ No amount of TTL discipline protects the locks.
 
 The fix is the policy, not the load: **queues and locks on an instance set to `noeviction`,
 cache on one set to `allkeys-lru`** (module 7 §7.3). Until the split, setting the shared
-instance to `noeviction` turns silent job/lock loss into loud OOM errors — at the price of cache
-writes failing instead of evicting, so it needs TTLs on every cache key and memory headroom.
+instance to `noeviction` turns silent job/lock loss into loud OOM errors — at the cost of cache
+writes failing instead of evicting old keys, so it requires TTLs on every cache key and sufficient
+memory headroom. **Coordinate this across all teams first:** switching an instance shared by every
+team from `volatile-lru` to `noeviction` will break any team whose cache `SET` calls do not catch
+OOM errors and fail open.
 
 ## 3.4 Risks of sharing one instance
 
@@ -113,20 +126,21 @@ flowchart LR
 
 | Risk | What it looks like | Mitigation |
 |------|-------------------|-----------|
-| Noisy neighbour (memory) | App A's cache growth makes App B's queue fail with OOM | Per-app memory budget, TTLs, alerts per prefix |
-| Noisy neighbour (CPU) | One app's `KEYS *`/big `HGETALL` raises latency for all | Ban O(N) commands, watch `SLOWLOG` |
-| Key collisions | Two apps write `product:123` | Mandatory app prefix |
-| Accidental wipe | Someone runs `FLUSHALL` in a script | One access policy per app without `@dangerous` (module 2 §2.4); never run scripts against shared prod |
-| Connection exhaustion | `ERR max number of clients reached` | One client per process, sane pool sizes |
-| Blast radius | Instance restart/failover hits every app at once | Know which tier we're on; make jobs resumable |
+| Noisy neighbor (memory) | App A's cache growth makes App B's queue fail with OOM | Per-team/app memory budget, TTLs, alerts per prefix |
+| Noisy neighbor (CPU) | One app's `KEYS *`/big `HGETALL` raises latency for all | Ban O(N) commands, watch `SLOWLOG`, throttle scans (`-i 0.1`) |
+| Key collisions | Two teams write `product:123` or share BullMQ's default `bull:` prefix | Mandatory unique prefix (`<team>:<app>:`) + explicit BullMQ `prefix` |
+| Accidental wipe | Someone runs `FLUSHALL` in a script | One access policy per app without `@dangerous` (module 2 §2.4), disable Access Keys once migrated; never run scripts against shared prod |
+| Connection exhaustion | `ERR max number of clients reached` (**C1 1 GB caps at 1,000 connections across all teams**) | One client per process, avoid N blocking connections per worker, set `connectionName: "<team>:<app>:<role>"`, per-team connection budgets |
+| Blast radius | Instance restart/failover hits every team at once | Know which tier we're on; make jobs resumable |
 
-**Proposal:** keep a small ownership table in this repo:
+**Proposal:** keep a shared org-wide ownership table whose memory budgets sum to **≤ 600 MB** and
+connection budgets sum to **≤ 800** (leaving headroom below C1's 1,000-connection limit):
 
-| Prefix | Owner app | Type (cache/queue/lock) | Budget | TTL policy |
-|--------|-----------|------------------------|--------|-----------|
-| `yotpo-sync:` | Yotpo sync | cache + locks | 80 MB | cache 1h ± jitter |
-| `{yotpo-sync}:` | Yotpo sync | queue | 30 MB | removeOnComplete 24h / 1000 |
-| … | … | … | … | … |
+| Team | Prefix | Owner app | Type (cache/queue/lock) | Memory budget | Connection budget | TTL policy |
+|------|--------|-----------|------------------------|---------------|-------------------|-----------|
+| Integrations | `yotpo-sync:` | Yotpo sync | cache + locks | 80 MB | 20 | cache 1h ± jitter |
+| Integrations | `{yotpo-sync}:` | Yotpo sync | queue | 30 MB | 20 | finished jobs expire after 24h |
+| … | … | … | … | … | … | … |
 
 ## 3.5 Performance: what makes Redis slow
 
@@ -134,7 +148,7 @@ flowchart LR
 2. **Too many round trips** — 10,000 sequential `GET`s at 1 ms each = 10 s. Use pipelines /
    `MGET`.
 3. **Big values** — a 5 MB value blocks the thread while it's copied and sent.
-4. **Expiry storms** — many keys expiring together causes CPU spikes and a stampede on the
+4. **Expiry storms** — having many keys expire at once causes CPU spikes and a stampede on the
    source. Add TTL jitter.
 5. **Fork pauses** — snapshots/replica syncs on a large dataset can pause briefly.
 6. **Network / client side** — saturated bandwidth, a blocked Node.js event loop, or too few
@@ -148,7 +162,7 @@ flowchart LR
 INFO memory        # used_memory, used_memory_rss, mem_fragmentation_ratio, maxmemory, maxmemory_policy
 INFO stats         # evicted_keys, expired_keys, keyspace_hits/misses, rejected_connections
 INFO clients       # connected_clients, blocked_clients
-INFO keyspace      # keys and keys-with-expiry per DB
+INFO keyspace      # keys and keys-with-expiry per DB (check db1..db15 too — --scan defaults to db0)
 SLOWLOG GET 25     # commands slower than slowlog-log-slower-than
 LATENCY DOCTOR
 MEMORY DOCTOR
@@ -166,7 +180,7 @@ the portal "Advanced settings" and Azure Monitor instead.
 | 99th percentile latency | high vs baseline | Microsoft common alert rules |
 | Cache Read / Cache Write (bandwidth) | near tier limit | Microsoft common alert rules |
 | Evicted Keys | > 0 while queues/locks share the instance | Our addition: any eviction may have hit a job or lock |
-| Connected Clients | trending up without traffic growth | Our addition: connection leak |
+| Connected Clients | > 70% of tier cap (700 on C1 1 GB) or trending up without traffic growth | Our addition: connection leak or org-wide exhaustion |
 | Errors | any failover / dataloss type | Our addition: tells us when to check for lost jobs |
 
 Look at these **overnight**: nightly jobs are when everyone writes at once.

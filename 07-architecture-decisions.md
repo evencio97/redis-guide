@@ -23,8 +23,11 @@ minute.
 
 ```ts
 const key = `yotpo-sync:ratelimit:${Math.floor(Date.now() / 60_000)}`
-const count = await redis.incr(key)
-if (count === 1) await redis.expire(key, 120)
+// INCR and EXPIRE in one transaction: a crash between two separate calls would leave a key
+// without TTL (module 2 §2.5). EXPIRE NX would avoid re-arming the TTL, but needs Redis 7.0.
+const res = await redis.multi().incr(key).expire(key, 120).exec()
+for (const [err] of res ?? []) if (err) throw err // never let an OOM/error silently turn into count 0
+const count = Number(res?.[0]?.[1])
 if (count > 600) throw new Error("rate limit reached")
 ```
 
@@ -41,7 +44,7 @@ await redis.set(`yotpo-sync:reviews:${productId}`, JSON.stringify(pick(fresh)), 
 ```
 
 **3. Short-lived coordination** — "is anyone running the full sync right now?" (`SET NX PX`),
-"which ids did this run already process?" (`SADD` with TTL), "what's due next?" (`ZADD` with
+"which IDs did this run already process?" (`SADD` with TTL), "what's due next?" (`ZADD` with
 time scores).
 
 **4. Real-time rankings / sliding windows** — top-N with `ZINCRBY` / `ZREVRANGE` in O(log N).
@@ -62,12 +65,12 @@ CREATE INDEX ON yotpo_product (store_id, sync_status);
 -- "which products failed for store X since yesterday?" — impossible to ask Redis efficiently
 ```
 
-100k products × 4 KB measured **397 MB** of Redis (two thirds of what we can plan with on the
+100k products at 4 KB each took **397 MB** of Redis (two-thirds of what we can plan with on the
 shared instance, module 3) vs a trivial table.
 If hot reads need to be faster, cache the *hot subset* in Redis with a TTL on top.
 
 **2. Anything that must not be lost** — sync history, cursors/checkpoints you can't recompute,
-audit, anything a customer or finance depends on.
+audit logs, or anything a customer or finance depends on.
 
 **3. Large or growing datasets** — RAM costs far more per GB than disk.
 
@@ -78,11 +81,14 @@ audit, anything a customer or finance depends on.
 | Need | PostgreSQL way | When it's enough |
 |------|---------------|-----------------|
 | Lock | `pg_try_advisory_lock(key)` (module 5 §5.4 C) | The lock protects PostgreSQL data |
-| Queue | `SELECT ... FOR UPDATE SKIP LOCKED` — documented for "queue-like tables" (and *only* those: it gives an inconsistent view by design) | Moderate job rates; you want enqueue in the same transaction as the data change (no "saved but enqueue failed" gap), off the shared Redis |
+| Queue | `SELECT ... FOR UPDATE SKIP LOCKED` — documented for "queue-like tables" (and *only* those: it gives an inconsistent view by design) | Moderate job rates; you want to enqueue in the same transaction as the data change (avoiding the "saved, but enqueue failed" gap) and stay off the shared Redis |
 | Queue, keeping the BullMQ API | BullMQ v6's optional PostgreSQL backend (PostgreSQL 13+, 14+ recommended) | BullMQ's docs say throughput is often ~1.5–2× lower than Redis, which stays the default |
-| Cache | Materialised view / `UNLOGGED` table (not WAL-logged: truncated after a crash, not replicated) | Moderate read rate, reconstructible data |
+| Cache | Materialized view / `UNLOGGED` table (not WAL-logged: truncated after a crash, not replicated) | Moderate read rate, reconstructible data |
 
-## 7.2 Redis (BullMQ) vs Azure Service Bus
+## 7.2 Redis queue vs Azure Service Bus
+
+The Redis column describes BullMQ (module 4 §4.5). A custom queue has only the features we build
+into it (module 4 §4.10).
 
 |  | Redis + BullMQ | Azure Service Bus |
 |--|----------------|-------------------|
@@ -91,8 +97,8 @@ audit, anything a customer or finance depends on.
 | Dead-letter queue | `failed` set (you build alerting/replay) | Built-in DLQ; message moves there after `MaxDeliveryCount` (default 10); never auto-cleaned |
 | Ordering | FIFO for waiting jobs; retries break order | **Sessions** (Standard/Premium): FIFO per session id, e.g. per store |
 | Duplicate detection | `jobId` while the job exists; deduplication option | Built-in on `MessageId` (Standard/Premium), window default 10 min, up to 7 days |
-| Delayed / scheduled | Delayed jobs + Job Schedulers (cron) | Scheduled messages (cancellable); **no recurring schedule** (needs a Functions timer or similar) |
-| Retries & backoff | Rich per-job config | Redelivery up to `MaxDeliveryCount`; backoff you implement |
+| Delayed / scheduled | Delayed jobs + Job Schedulers (cron) | Scheduled messages (cancelable); **no recurring schedule** (needs a Functions timer or similar) |
+| Retries & backoff | Rich per-job config | Redelivery up to `MaxDeliveryCount`; you implement backoff yourself |
 | Rate limiting, priorities, progress | Built in | Not built in |
 | Pub/sub fan-out | Limited | Topics + subscriptions with filters |
 | Message size | Job data lives in Redis RAM — keep it small | 256 KB Standard; Premium 1 MB default, up to 100 MB over AMQP |
@@ -102,11 +108,12 @@ audit, anything a customer or finance depends on.
 
 ### Rules of thumb
 
-- **BullMQ on Redis** fits: many small internal jobs, rich retry/rate-limit/priority needs,
-  cron schedules, low latency, team already fluent in it — *provided* the Redis is reliable
-  (Standard+), sized, and `noeviction`.
-- **Service Bus** fits: messages that **must not be lost** (orders, financial events), strict
-  per-entity ordering (sessions), integration between different teams/services/languages,
+- **A Redis queue (BullMQ recommended)** fits workloads with many small internal jobs, rich
+  retry/rate-limit/priority needs, cron schedules, low latency, and the team's existing Redis skills
+  — *provided* the Redis instance is reliable (Standard+), properly sized, and configured with
+  `noeviction`.
+- **Service Bus** fits workloads with messages that **must not be lost** (orders, financial events),
+  strict per-entity ordering (sessions), integration between different teams/services/languages,
   built-in DLQ and duplicate detection, or when the shared Redis is already at its limit.
 - A common hybrid: durable inbound events on Service Bus, internal fan-out on BullMQ. Or an Azure
   Functions timer → Service Bus for scheduling without Redis at all.
@@ -135,33 +142,35 @@ flowchart LR
 |--|----------------|---------------------------------------|---------------------------|
 | Cost | Lowest | +1 small instance | Highest |
 | Eviction policy | One compromise policy | `noeviction` for queues, `allkeys-lru` for cache | Tailored |
-| Noisy neighbour | All apps affect all apps | Cache spikes can't break queues | Isolated |
+| Noisy neighbor | All apps affect all apps | Cache spikes can't break queues | Isolated |
 | Blast radius | Everything at once | Halved | Per app |
 | Operational effort | Low | Low | Higher |
 
 **Recommendation path:**
 
-1. **Now:** key prefixes, TTLs on every cache key, BullMQ retention, memory budget per prefix,
-   alerts (modules 2–3), and decide between `noeviction` and accepting lock eviction on the
-   shared instance (module 3 §3.3). Costs nothing.
+1. **Now:** key prefixes, TTLs on every cache key, job retention, memory and connection budgets per
+   team/prefix, alerts (modules 2–3), and coordinate across all teams on whether to switch to
+   `noeviction` (requires fail-open cache writes everywhere) or accept lock eviction until the split
+   (module 3 §3.3). Costs nothing.
 2. **Next:** split into a **queue/lock instance (`noeviction`)** and a **cache instance
    (`allkeys-lru`)**. This is the fix for the eviction conflict itself, not only a capacity step —
    don't wait for Used Memory > 75% or an incident.
 3. **Critical, high-volume or must-not-lose workloads:** dedicated instance, PostgreSQL-backed
    queue, or Service Bus.
-4. **New instances should be Azure Managed Redis.** Azure Cache for Redis retires on
-   **September 30, 2028** (README platform note); each new instance on it is a migration we'll owe.
+4. **New instances must be Azure Managed Redis.** Since October 1, 2026, existing customers
+   can't create new Azure Cache for Redis instances, and the service retires on
+   **September 30, 2028** (README platform note).
 
 ### What changes on Azure Managed Redis
 
 | Topic | Azure Cache for Redis (today) | Azure Managed Redis |
 |-------|------------------------------|--------------------|
-| Redis version | 6.0 (below BullMQ's 6.2 baseline) | 7.4 default (8.2 in preview) |
-| Topology | Single shard unless Premium clustering | **Clustered on every SKU**; default OSS cluster policy → multi-key commands must hit one hash slot. Non-clustered policy only for ≤ 25 GB, chosen at creation |
-| BullMQ impact | Works with any prefix | Needs a hash-tag prefix, e.g. `prefix: "{yotpo-sync}"` |
-| Eviction default | `volatile-lru` | `volatile-lru`; `NoEviction` can be set (needed for a queue instance) |
+| Redis version | 6.0 per Microsoft docs (to confirm on ours; below BullMQ's recommended 6.2) | 7.4 |
+| Topology | Single shard unless Premium clustering | **Clustered on every SKU by default** (OSS cluster policy → multi-key commands must hit one hash slot; Enterprise cluster hides sharding behind a proxy). **Non-clustered** mode is available for ≤ 25 GB (chosen at creation) — a small dedicated queue instance doesn't *have* to run clustered, though hash tags remain good future-proofing |
+| Queue impact | Works with any key names | Under OSS cluster policy, every key used together in a Lua script or `MULTI` needs one hash tag, e.g. `{yotpo-sync}` (BullMQ: `prefix: "{yotpo-sync}"`), and the client must support cluster mode; TLS runs on port 10000 |
+| Eviction & reserved memory | `volatile-lru`; `maxmemory-reserved` / `maxfragmentationmemory-reserved` (10% each) | `volatile-lru`; `NoEviction` can be set (needed for a queue instance). AMR manages memory internally and does not expose `maxmemory-reserved` |
 | Smallest size | ours: 1 GB, shared | 0.5 GB (Balanced B0) — a dedicated queue instance can be small |
-| HA / persistence | Standard: replica; Premium: RDB (AOF preview) | HA on by default (can't be turned off later); RDB **or** AOF |
+| HA / persistence | Standard: replica; Premium: RDB (AOF preview) | HA on by default (can't be turned off later); RDB **or** AOF (**persistence requires HA to be enabled**) |
 
 ### Cost thinking
 
